@@ -724,7 +724,7 @@ function latestVital(metric) { return latestBy(S.vitals.filter(v => v.metric ===
 function latestLabs() { return [...labsByTest().values()].map(a => a[a.length - 1]); }
 function viewHome() {
   const bps = bpSorted(), last = bps[bps.length - 1];
-  const labsNow = latestLabs(), flagged = labsNow.filter(l => ['low', 'high'].includes(labFlag(l))).sort((a, b) => b.date.localeCompare(a.date));
+  const labsNow = latestLabs(), flagged = labsNow.filter(l => ['low', 'high', 'abnormal'].includes(labFlag(l))).sort((a, b) => b.date.localeCompare(a.date));
   const alerts = [];
   if (last) {
     const c = bpCat(last.sys, last.dia);
@@ -737,7 +737,10 @@ function viewHome() {
   const lastBackup = window.__lastBackup;
   const hasData = S.labs.length + S.scans.length + S.bp.length + S.vitals.length + S.workouts.length > 0;
   if (hasData && (!lastBackup || Date.now() - lastBackup > 30 * DAY)) alerts.push(`<div class="alert info"><span class="ic">💾</span><div><b>Back up your data</b><span class="small">${lastBackup ? 'Last backup was ' + fmtTs(lastBackup) + '.' : 'No backup yet.'} Data lives only on this device. <a data-go="#/more/backup">Back up now</a></span></div></div>`);
-  let body = alerts.join('');
+  let body = '';
+  if (SETTINGS.bloodType) body += `<div class="card" data-go="#/more" style="cursor:pointer"><div class="row between"><div><div class="tiny" style="text-transform:uppercase;letter-spacing:.6px;font-weight:650">Blood type</div><div class="med">${esc(SETTINGS.bloodType)}</div></div><span class="tiny muted">Profile</span></div></div>`;
+  body += alerts.join('');
+
   if (!hasData) body += `<div class="card empty"><div class="em">🩺</div><b>Welcome</b><p class="muted">Your health records live here, privately, on this device only. Start by adding a reading or importing a file.</p><div class="btns"><button class="btn" data-act="addBP">Add blood pressure</button><button class="btn sec" data-act="addLab">Add lab result</button></div><div class="btns" style="margin-top:10px"><button class="btn ghost" data-go="#/more/import">Import a file</button><button class="btn ghost" data-go="#/more/help">How it works</button></div></div>`;
   // BP card
   if (last) {
@@ -916,6 +919,11 @@ function viewMore() {
   ${item('#/more/backup', '💾', 'Backup & restore', 'Save everything to a file, including PDFs and images')}
   ${item('#/more/lock', '🔒', 'Passcode (privacy screen)', window.__hasPin ? 'On' : 'Off')}
   ${item('#/more/help', '❓', 'Help', 'How to export from Apple Health / Health Auto Export')}</div></div>
+  <div class="card"><h2>Profile</h2><label class="field" style="margin:0"><span>Blood type</span><select data-act="setUnit" data-k="bloodType">
+    <option value="">Not set</option>
+    ${['A+','A-','B+','B-','AB+','AB-','O+','O-'].map(t => `<option value="${t}" ${SETTINGS.bloodType === t ? 'selected' : ''}>${t}</option>`).join('')}
+  </select></label>
+  <div class="tiny" style="margin-top:8px">Stored only on this device. You can also set this by importing a file.</div></div>
   <div class="card"><h2>Units</h2><div class="two"><label class="field" style="margin:0"><span>Weight</span><select data-act="setUnit" data-k="weightUnit"><option ${SETTINGS.weightUnit === 'kg' ? 'selected' : ''}>kg</option><option ${SETTINGS.weightUnit === 'lb' ? 'selected' : ''}>lb</option></select></label><label class="field" style="margin:0"><span>Distance</span><select data-act="setUnit" data-k="distUnit"><option ${SETTINGS.distUnit === 'km' ? 'selected' : ''}>km</option><option ${SETTINGS.distUnit === 'mi' ? 'selected' : ''}>mi</option></select></label></div></div>
   <div class="card"><h2>Storage</h2><div class="small muted" id="storageInfo">All data is stored only in this browser on this device. Nothing is uploaded.</div></div>
   <div class="card"><h2>Danger zone</h2><button class="btn danger block" data-act="eraseAll">Erase all data on this device</button></div>
