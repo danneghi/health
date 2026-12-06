@@ -142,6 +142,12 @@ table.t{width:100%;border-collapse:collapse;font-size:14px} table.t td,table.t t
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(var(--tab) + env(safe-area-inset-bottom) + 14px);background:var(--ink);color:var(--bg);padding:10px 18px;border-radius:99px;font-size:15px;z-index:80;max-width:90%}
 .spark{width:70px;height:26px;flex:none}
 .disc{font-size:12.5px;color:var(--ink3);text-align:center;padding:4px 20px}
+
+/* iOS-safe visually hidden file input: do not use display:none (Safari may ignore .click() / labels). */
+.sr-file{position:fixed;left:0;top:0;width:1px;height:1px;opacity:0.001;overflow:hidden;z-index:-1;pointer-events:none}
+label.btn{cursor:pointer}
+#importStatus .nm{font-weight:650;word-break:break-all}
+
 </style>
 </head>
 <body>
@@ -149,6 +155,7 @@ table.t{width:100%;border-collapse:collapse;font-size:14px} table.t td,table.t t
 <div id="overlay"></div>
 <script>
 'use strict';
+const APP_VERSION = '1.2 (2026-12-05)';
 /* ---------- tiny helpers ---------- */
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -180,7 +187,7 @@ function openDB() {
   });
 }
 const DB = {
-  run(store, mode, fn) { return new Promise((res, rej) => { const t = _db.transaction(store, mode); const st = t.objectStore(store); let out; const rq = fn(st); if (rq) rq.onsuccess = () => { out = rq.result; }; t.oncomplete = () => res(out); t.onerror = t.onabort = () => rej(t.error); }); },
+  run(store, mode, fn) { return new Promise((res, rej) => { const t = _db.transaction(store, mode); const st = t.objectStore(store); let out; let rq; const fail = () => rej(t.error || (rq && rq.error) || new Error('Storage ' + mode + ' on ' + store + ' was cancelled')); try { rq = fn(st); } catch (e) { return rej(e); } if (rq) { rq.onsuccess = () => { out = rq.result; }; rq.onerror = fail; } t.oncomplete = () => res(out); t.onerror = t.onabort = fail; }); },
   all: s => DB.run(s, 'readonly', st => st.getAll()),
   get: (s, id) => DB.run(s, 'readonly', st => st.get(id)),
   put: (s, o) => DB.run(s, 'readwrite', st => st.put(o)),
@@ -197,6 +204,81 @@ async function loadAll(which) {
 const saveSettings = () => DB.put('meta', { key: 'settings', value: SETTINGS });
 const getMeta = async k => (await DB.get('meta', k))?.value;
 const setMeta = (k, v) => DB.put('meta', { key: k, value: v });
+
+const FILE_CHUNK = 256 * 1024;
+const chunkId = (id, i) => id + '::chunk::' + i;
+const isFileChunk = id => String(id).includes('::chunk::');
+function idbErr(e) {
+  if (!e) return 'storage error';
+  const parts = [e.name, e.message, e.code != null ? ('code ' + e.code) : ''].filter(Boolean);
+  return parts.join(' — ') || 'storage error';
+}
+function fileBlob(rec) {
+  if (!rec) return null;
+  if (rec.blob instanceof Blob) return rec.blob;
+  if (rec.buf) return new Blob([rec.buf], { type: rec.type || 'application/octet-stream' });
+  return null;
+}
+async function loadFileBlob(idOrRec) {
+  const rec = typeof idOrRec === 'object' && idOrRec ? idOrRec : await DB.get('files', idOrRec);
+  if (!rec) return null;
+  const direct = fileBlob(rec);
+  if (direct) return direct;
+  if (rec.nChunks) {
+    const parts = [];
+    for (let i = 0; i < rec.nChunks; i++) {
+      const c = await DB.get('files', chunkId(rec.id, i));
+      if (!c || !c.buf) throw new Error('Attached file is incomplete on this device');
+      parts.push(c.buf);
+    }
+    return new Blob(parts, { type: rec.type || 'application/octet-stream' });
+  }
+  return null;
+}
+async function allFileMeta() {
+  return (await DB.all('files')).filter(f => !isFileChunk(f.id));
+}
+async function putStoredFile(meta, data) {
+  const type = meta.type || (data && data.type) || 'application/octet-stream';
+  let u8;
+  if (data instanceof Uint8Array) u8 = data;
+  else if (data instanceof ArrayBuffer) u8 = new Uint8Array(data);
+  else if (data instanceof Blob) u8 = new Uint8Array(await data.arrayBuffer());
+  else throw new Error('the attached file had no data');
+  const size = meta.size ?? u8.byteLength;
+  const base = { id: meta.id, name: meta.name, type, size };
+  const toBuf = bytes => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  try {
+    await DB.put('files', { ...base, buf: toBuf(u8) });
+    return;
+  } catch (e1) {
+    try {
+      await DB.put('files', { ...base, blob: new Blob([u8], { type }) });
+      return;
+    } catch (e2) {
+      const nChunks = Math.max(1, Math.ceil(u8.byteLength / FILE_CHUNK));
+      try {
+        await DB.put('files', { ...base, nChunks });
+        for (let i = 0; i < nChunks; i++) {
+          const slice = u8.subarray(i * FILE_CHUNK, (i + 1) * FILE_CHUNK);
+          await DB.put('files', { id: chunkId(meta.id, i), buf: toBuf(new Uint8Array(slice)) });
+        }
+      } catch (e3) {
+        throw new Error(idbErr(e3) || idbErr(e2) || idbErr(e1));
+      }
+    }
+  }
+}
+async function delFiles(ids) {
+  for (const id of ids) {
+    const rec = await DB.get('files', id);
+    if (rec && rec.nChunks) {
+      for (let i = 0; i < rec.nChunks; i++) await DB.del('files', chunkId(id, i));
+    }
+    await DB.del('files', id);
+  }
+}
+
 
 /* ---------- health logic ---------- */
 const BP_CATS = {
@@ -588,20 +670,58 @@ async function planFromBackup(obj) {
   p.files = obj.files || []; p.settings = obj.settings || null;
   return p;
 }
+function sniffPrefix(bytes) {
+  if (!bytes || !bytes.length) return 'empty';
+  // skip UTF-8 BOM
+  let i = (bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) ? 3 : 0;
+  if (bytes[i] === 0xFF && bytes[i + 1] === 0xFE) return 'text16'; // UTF-16 LE
+  if (bytes[i] === 0xFE && bytes[i + 1] === 0xFF) return 'text16';
+  if (bytes[i] === 0x25 && bytes[i + 1] === 0x50 && bytes[i + 2] === 0x44 && bytes[i + 3] === 0x46) return 'pdf'; // %PDF
+  if (bytes[i] === 0x89 && bytes[i + 1] === 0x50 && bytes[i + 2] === 0x4E) return 'image'; // PNG
+  if (bytes[i] === 0xFF && bytes[i + 1] === 0xD8) return 'image'; // JPEG
+  if (bytes[i] === 0x47 && bytes[i + 1] === 0x49 && bytes[i + 2] === 0x46) return 'image'; // GIF
+  if (bytes[i] === 0x50 && bytes[i + 1] === 0x4B) return 'zip'; // zip / xlsx / export.zip
+  return 'text';
+}
+function readFileText(file) {
+  return new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => res(String(r.result || ''));
+    r.onerror = () => rej(new Error('The phone could not read this file. Try again, or use “Paste the file text” on the Import screen.'));
+    r.readAsText(file);
+  });
+}
 async function planFromFile(file) {
-  const text = await file.text(); const t = text.trimStart();
+  const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+  const kind = sniffPrefix(head);
+  if (kind === 'empty' || file.size === 0) throw new Error('This file is empty.');
+  if (kind === 'pdf') throw new Error('This is a PDF. The Import screen needs the import file (a JSON or CSV), not the original records PDF.');
+  if (kind === 'image') throw new Error('This is an image, not an import file. Choose the JSON or CSV file.');
+  if (kind === 'zip') throw new Error('This looks like a zip (for example Apple Health’s export.zip). Unzip it first, or use a Health Auto Export JSON or CSV.');
+  if (kind === 'text16') throw new Error('This file looks like UTF-16 text, which cannot be read here. Re-save it as UTF-8 JSON or CSV and try again.');
+  let text;
+  try { text = await readFileText(file); }
+  catch (e) { throw e; }
+  const t = String(text || '').replace(/^\uFEFF/, '').trimStart();
+  if (!t) throw new Error('This file has no text to import.');
   if (t.startsWith('{') || t.startsWith('[')) {
-    let obj; try { obj = JSON.parse(text); } catch (e) { throw new Error('This file is not valid JSON.'); }
+    let obj;
+    try { obj = JSON.parse(t); }
+    catch (e) {
+      const hint = (e && e.message) ? e.message : 'invalid JSON';
+      throw new Error('This file is not valid JSON (' + hint + '). If you saved it from a chat, make sure you picked the import file itself, not a preview.');
+    }
     if (obj && obj.app === 'health-app') return planFromBackup(obj);
     if (Array.isArray(obj)) obj = { data: { metrics: [], workouts: obj } };
     if (obj && (obj.data?.metrics || obj.data?.workouts || obj.metrics || obj.workouts)) return planFromHAE(obj);
-    throw new Error('Unrecognized JSON. Use an app backup or a Health Auto Export JSON file.');
+    throw new Error('This JSON is not a Health backup or a Health Auto Export file.');
   }
-  return planFromCSV(text, file.name);
+  // Content looks like a table / CSV (name and MIME type are ignored).
+  return planFromCSV(t, file.name || 'import');
 }
 function scanMergeKey(s) { return `${String(s.type || '').toLowerCase()}|${s.date || ''}|${String(s.result || '').toLowerCase()}`; }
 function bpMergeKey(b) { return `${b.ts}|${b.sys}|${b.dia}`; }
-async function commitPlan(p, replace) {
+async function commitPlan(p, replace, onProgress) {
   const stats = { labsIn: (p.labs || []).length, labsAdded: 0, labsSkipped: 0, scansIn: (p.scans || []).length, scansAdded: 0, scansSkipped: 0, bpIn: (p.bp || []).length, bpAdded: 0, bpSkipped: 0, filesAdded: 0 };
   if (replace) { for (const s of ['labs', 'scans', 'bp', 'vitals', 'workouts', 'files']) await DB.clear(s); }
   let labs = p.labs || [], scans = p.scans || [], bp = p.bp || [], files = p.files || [];
@@ -628,11 +748,59 @@ async function commitPlan(p, replace) {
   stats.labsAdded = labs.length; stats.scansAdded = scans.length; stats.bpAdded = bp.length;
   await DB.putMany('labs', labs); await DB.putMany('scans', scans); await DB.putMany('bp', bp);
   await DB.putMany('vitals', p.vitals()); await DB.putMany('workouts', p.workouts);
-  for (const f of files) { const blob = await (await fetch(f.data)).blob(); await DB.put('files', { id: f.id, name: f.name, type: f.type, size: f.size ?? blob.size, blob }); stats.filesAdded++; }
+  const nFiles = files.length;
+  const prepared = [];
+  for (let i = 0; i < nFiles; i++) {
+    const f = files[i];
+    if (typeof onProgress === 'function') onProgress('Reading attached file ' + (i + 1) + ' of ' + nFiles + '…');
+    try {
+      const blob = dataUrlToBlob(f.data);
+      f.data = null;
+      prepared.push({ meta: { id: f.id, name: f.name, type: f.type || blob.type, size: f.size ?? blob.size }, blob });
+    } catch (e) {
+      const why = (e && e.message) ? e.message : 'could not decode';
+      throw new Error('Could not read the attached file “' + (f.name || 'file') + '”: ' + why + '.');
+    }
+    await new Promise(r => setTimeout(r, 0));
+  }
+  for (let i = 0; i < prepared.length; i++) {
+    const { meta, blob } = prepared[i];
+    if (typeof onProgress === 'function') onProgress('Saving attached file ' + (i + 1) + ' of ' + prepared.length + '…');
+    try {
+      await putStoredFile(meta, blob);
+      prepared[i].blob = null;
+      stats.filesAdded++;
+    } catch (e) {
+      const why = (e && e.message) ? e.message : 'storage error';
+      throw new Error('Could not save the attached file “' + (meta.name || 'file') + '”: ' + why + '. The file may be too large for this device.');
+    }
+    await new Promise(r => setTimeout(r, 0));
+  }
   if (p.settings) { Object.assign(SETTINGS, p.settings); await saveSettings(); }
   await loadAll();
   p.commitStats = stats;
   return stats;
+}
+function dataUrlToBlob(dataUrl) {
+  if (dataUrl instanceof Blob) return dataUrl;
+  if (typeof dataUrl !== 'string' || !dataUrl) throw new Error('the attached file had no data');
+  const comma = dataUrl.indexOf(',');
+  if (comma < 0) throw new Error('the attached file was not in a readable format');
+  const head = dataUrl.slice(0, comma);
+  let body = dataUrl.slice(comma + 1);
+  const mime = (head.match(/^data:([^;,]+)/i) || [, 'application/octet-stream'])[1] || 'application/octet-stream';
+  if (!/;base64/i.test(head)) {
+    try { body = decodeURIComponent(body); } catch (e) { /* keep as-is */ }
+    return new Blob([body], { type: mime });
+  }
+  body = body.replace(/\s/g, '');
+  let bin;
+  try { bin = atob(body); }
+  catch (e) { throw new Error('the attached file’s data was not valid base64'); }
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
 }
 /* ---------- routing / shell ---------- */
 const ICONS = {
@@ -670,6 +838,8 @@ function render() {
 }
 window.addEventListener('hashchange', () => { closeSheet(); render.keep = false; render(); window.scrollTo(0, 0); });
 document.addEventListener('click', e => {
+  // Never preventDefault on the import file label — iOS needs the native label→input gesture.
+  if (e.target.closest('label[for="importFile"], #importFile')) return;
   const g = e.target.closest('[data-go]'); if (g) { e.preventDefault(); go(g.dataset.go); return; }
   const a = e.target.closest('[data-act]'); if (a) { e.preventDefault(); ACT[a.dataset.act]?.(a.dataset, a); }
 });
@@ -694,21 +864,25 @@ function filesBlock(files) {
 async function saveNewFiles(input) {
   const out = [];
   for (const f of input?.files || []) {
-    const id = uid(); await DB.put('files', { id, name: f.name, type: f.type || (/\.pdf$/i.test(f.name) ? 'application/pdf' : 'application/octet-stream'), size: f.size, blob: f });
-    out.push({ id, name: f.name, type: f.type || (/\.pdf$/i.test(f.name) ? 'application/pdf' : ''), size: f.size });
+    const id = uid();
+    const type = f.type || (/\.pdf$/i.test(f.name) ? 'application/pdf' : 'application/octet-stream');
+    await putStoredFile({ id, name: f.name, type, size: f.size }, f);
+    out.push({ id, name: f.name, type, size: f.size });
   }
   return out;
 }
-const delFiles = async ids => { for (const id of ids) await DB.del('files', id); };
 async function viewFile(id) {
   const rec = await DB.get('files', id); if (!rec) return toast('File not found on this device');
-  const url = URL.createObjectURL(rec.blob); const isImg = /^image\//.test(rec.type), isPdf = /pdf/i.test(rec.type) || /\.pdf$/i.test(rec.name);
+  let blob;
+  try { blob = await loadFileBlob(rec); } catch (e) { return toast('Could not open this file: ' + ((e && e.message) || 'storage error')); }
+  if (!blob) return toast('This attached file is missing its data');
+  const url = URL.createObjectURL(blob); const isImg = /^image\//.test(rec.type), isPdf = /pdf/i.test(rec.type) || /\.pdf$/i.test(rec.name);
   const v = document.createElement('div'); v.className = 'viewer';
   v.innerHTML = `<div class="vb"><button data-v="close">Close</button><span class="nm">${esc(rec.name)}</span>${navigator.canShare ? '<button data-v="share">Share</button>' : ''}<a href="${url}" target="_blank" rel="noopener" ${isPdf ? '' : `download="${esc(rec.name)}"`}>Open</a></div><div class="body">${isImg ? `<img src="${url}" alt="">` : isPdf ? `<iframe src="${url}" title="PDF"></iframe>` : '<p style="color:#fff;padding:20px">Preview not available. Tap Open or Share.</p>'}</div>`;
   v.addEventListener('click', async e => {
     const b = e.target.closest('[data-v]')?.dataset.v;
     if (b === 'close') { v.remove(); URL.revokeObjectURL(url); }
-    if (b === 'share') { try { const f = new File([rec.blob], rec.name, { type: rec.type }); if (navigator.canShare({ files: [f] })) await navigator.share({ files: [f] }); } catch (_) {} }
+    if (b === 'share') { try { const f = new File([blob], rec.name, { type: rec.type }); if (navigator.canShare({ files: [f] })) await navigator.share({ files: [f] }); } catch (_) {} }
   });
   document.body.appendChild(v);
 }
@@ -849,7 +1023,7 @@ function viewBP() {
   const tile = (lab, s) => { const c = s ? bpCat(s.sys, s.dia) : null; return `<div class="tile"><div class="lab">${lab}</div>${s ? `<div class="v c-${c}">${num(s.sys, 0)}/${num(s.dia, 0)}</div><div class="tiny">${s.n} reading${s.n > 1 ? 's' : ''}</div>` : `<div class="v muted">—</div><div class="tiny">no readings</div>`}</div>`; };
   const chart = vis.length ? lineChart({ series: [{ color: 'var(--ink)', pts: vis.map(b => ({ t: b.ts, v: b.sys, color: BP_CATS[bpCat(b.sys, b.dia)].color, tip: `${fmtTs(b.ts)}: ${b.sys}/${b.dia}${b.pulse ? ' · pulse ' + b.pulse : ''} — ${BP_CATS[bpCat(b.sys, b.dia)].label}` })) }, { color: 'var(--ink3)', pts: vis.map(b => ({ t: b.ts, v: b.dia, color: BP_CATS[bpCat(b.sys, b.dia)].color, tip: `${fmtTs(b.ts)}: ${b.sys}/${b.dia}${b.pulse ? ' · pulse ' + b.pulse : ''} — ${BP_CATS[bpCat(b.sys, b.dia)].label}` })) }], refLines: [{ v: 130, label: '130' }, { v: 80, label: '80' }], h: 210, label: 'Blood pressure trend' }) + '<div class="legend">' + Object.values(BP_CATS).map(c => `<span><span class="dot" style="background:${c.color}"></span>${c.label}</span>`).join('') + '</div><div class="legend"><span>Upper line: systolic · lower line: diastolic · dashed: Stage 1 thresholds</span></div>' : `<p class="muted small" style="margin:0">${all.length ? 'No readings in this period.' : 'No readings yet.'}</p>`;
   const list = [...all].reverse().slice(0, ui.bpAll ? 9999 : 25);
-  const body = `<div class="btns"><button class="btn" data-act="addBP">+ Add reading</button><button class="btn sec" data-act="importCSV">Import CSV</button></div>
+  const body = `<div class="btns"><button class="btn" data-act="addBP">+ Add reading</button>${importFileLabel("Import CSV", "sec")}</div>
   ${last ? `<div class="card"><h2>Latest</h2><div class="row between"><div class="big c-${bpCat(last.sys, last.dia)}">${last.sys}/${last.dia}</div><div style="text-align:right">${bpPill(bpCat(last.sys, last.dia))}<div class="small muted" style="margin-top:4px">${last.pulse ? `Pulse ${last.pulse} · ` : ''}${fmtTs(last.ts)}</div></div></div></div>` : ''}
   <div class="tiles">${tile('7-day average', s7)}${tile('30-day average', s30)}</div>
   <div class="card"><h2>Trend</h2><div class="chips" style="margin-bottom:8px">${[[7, '7d'], [30, '30d'], [90, '90d'], [365, '1y'], [0, 'All']].map(([d, l]) => `<button class="chip ${rng === d ? 'on' : ''}" data-act="bpRange" data-d="${d}">${l}</button>`).join('')}</div>${chart}</div>
@@ -900,7 +1074,7 @@ function viewFitness() {
     const cut = wk[0].start - 30 * DAY, rec = wk.filter(w => w.start >= cut);
     parts.push(`<div class="card"><h2>Workouts</h2><div class="tiles3" style="margin-bottom:10px"><div class="tile"><div class="lab">30 days</div><div class="v">${rec.length}</div></div><div class="tile"><div class="lab">Minutes</div><div class="v">${num(rec.reduce((a, w) => a + (w.duration || 0), 0) / 60, 0)}</div></div><div class="tile"><div class="lab">kcal</div><div class="v">${num(rec.reduce((a, w) => a + (w.energy || 0), 0), 0)}</div></div></div><div class="list">${wk.slice(0, 15).map(w => `<div class="item" style="cursor:default"><div class="grow"><div class="t">${esc(w.name)}</div><div class="tiny">${fmtTs(w.start)}</div></div><div style="text-align:right" class="small">${w.duration ? num(w.duration / 60, 0) + ' min' : ''}${w.distance ? '<br>' + num(kmToDisp(w.distance), 1) + ' ' + SETTINGS.distUnit : ''}${w.avgHR ? '<br>' + w.avgHR + ' bpm avg' : ''}${w.energy ? '<br>' + num(w.energy, 0) + ' kcal' : ''}</div></div>`).join('')}</div></div>`);
   }
-  const body = `<div class="btns"><button class="btn" data-act="importFitness">Import Health Auto Export</button><button class="btn sec" data-act="addVital">+ Add entry</button></div>
+  const body = `<div class="btns">${importFileLabel("Import Health Auto Export")}<button class="btn sec" data-act="addVital">+ Add entry</button></div>
   ${parts.length ? `<div class="chips">${[[30, '30d'], [90, '90d'], [365, '1y'], [3650, 'All']].map(([d, l]) => `<button class="chip ${rng === d ? 'on' : ''}" data-act="fitRange" data-d="${d}">${l}</button>`).join('')}</div>${parts.join('')}` : `<div class="card empty"><div class="em">👟</div><b>No fitness data yet</b><p class="muted">Export from Health Auto Export on your iPhone (JSON or CSV) and import it here. See <a class="link" data-go="#/more/help">Help</a> for the steps.</p></div>`}`;
   return shell('Fitness & vitals', body);
 }
@@ -927,7 +1101,7 @@ function viewMore() {
   <div class="card"><h2>Units</h2><div class="two"><label class="field" style="margin:0"><span>Weight</span><select data-act="setUnit" data-k="weightUnit"><option ${SETTINGS.weightUnit === 'kg' ? 'selected' : ''}>kg</option><option ${SETTINGS.weightUnit === 'lb' ? 'selected' : ''}>lb</option></select></label><label class="field" style="margin:0"><span>Distance</span><select data-act="setUnit" data-k="distUnit"><option ${SETTINGS.distUnit === 'km' ? 'selected' : ''}>km</option><option ${SETTINGS.distUnit === 'mi' ? 'selected' : ''}>mi</option></select></label></div></div>
   <div class="card"><h2>Storage</h2><div class="small muted" id="storageInfo">All data is stored only in this browser on this device. Nothing is uploaded.</div></div>
   <div class="card"><h2>Danger zone</h2><button class="btn danger block" data-act="eraseAll">Erase all data on this device</button></div>
-  <div class="disc">Health v1 · private, on-device · not medical advice</div>`);
+  <div class="disc">Health v${APP_VERSION} · private, on-device · not medical advice</div>`);
 }
 function viewHelp() {
   return shell('Help', `<div class="card help">
@@ -944,40 +1118,95 @@ function viewHelp() {
 
 /* ---------- IMPORT ---------- */
 let pending = null;
-function viewImport() {
-  return shell('Import data', `<div class="card"><p style="margin-top:0">Choose a file. The app figures out what it is and shows a preview before anything is saved.</p><ul class="small muted" style="padding-left:20px"><li>Health Auto Export <b>JSON</b> or <b>CSV</b></li><li>Blood pressure <b>CSV</b> (date, systolic, diastolic, pulse)</li><li>An app <b>backup</b> file (.json)</li></ul><button class="btn block" data-act="pickImport">Choose file…</button><div id="importPreview"></div></div>`, { back: '#/more', backLabel: 'More' });
+let importPreviewHTML = '';
+function setImportPreview(html) {
+  importPreviewHTML = html || '';
+  const box = $('#importPreview');
+  if (box) box.innerHTML = importPreviewHTML;
 }
-function pickFile(accept, cb) { const i = document.createElement('input'); i.type = 'file'; i.accept = accept; i.multiple = false; i.onchange = () => { if (i.files[0]) cb(i.files[0]); }; i.click(); }
+function importFileLabel(text, extraClass) {
+  return `<label class="btn ${extraClass || 'block'}" for="importFile">${text}</label>`;
+}
+function viewImport() {
+  return shell('Import data', `<div class="card"><p style="margin-top:0">Choose a file. The app figures out what it is from the contents (the file name and type do not matter) and shows a preview before anything is saved.</p><ul class="small muted" style="padding-left:20px"><li>Health Auto Export <b>JSON</b> or <b>CSV</b></li><li>Blood pressure <b>CSV</b> (date, systolic, diastolic, pulse)</li><li>An app <b>backup</b> or import file</li></ul>
+  ${importFileLabel('Choose file…')}
+  <div class="tiny muted" style="margin:8px 0 0">On iPhone, pick the file from Files. If it is greyed out, tap Browse and look in Downloads or in the chat app’s folder. Any file is allowed — including ones with no extension.</div>
+  <div id="importPreview">${importPreviewHTML}</div>
+  <div style="margin-top:16px"><button type="button" class="btn ghost block" data-act="showPaste">Or paste the file text…</button></div>
+  <div id="pasteBox" hidden>
+    <label class="field" style="margin-top:12px"><span>Paste JSON or CSV</span><textarea id="pasteArea" placeholder="The text stays on this phone. Nothing is uploaded."></textarea></label>
+    <button type="button" class="btn block" data-act="importPasted">Preview pasted text</button>
+  </div></div>`, { back: '#/more', backLabel: 'More' });
+}
+function pickFile(_accept, cb) {
+  // Keep a single in-document file input (no accept=). Programmatic click() is a fallback
+  // for older buttons; iOS Home Screen apps should use the <label for="importFile"> instead.
+  const i = ensureImportInput();
+  i._cb = cb || startImport;
+  try { i.click(); } catch (e) { toast('Tap Choose file… to pick a file'); }
+}
+function importReadingStatus(file, msg) {
+  const name = (file && file.name) ? file.name : 'Untitled';
+  const size = file && file.size != null ? fmtSize(file.size) : '';
+  return `<div id="importStatus" class="card" style="margin-top:12px"><div class="nm">${esc(name)}</div><div class="tiny">${esc(size)}${size ? ' · ' : ''}stays on this phone</div><p class="muted" style="margin:8px 0 0">${esc(msg || 'Reading…')}</p></div>`;
+}
+async function waitForImportBox() {
+  if (route().tab !== 'more' || route().sub !== 'import') {
+    go('#/more/import');
+  }
+  for (let n = 0; n < 40; n++) {
+    const box = $('#importPreview');
+    if (box) return box;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  return null;
+}
 async function startImport(file) {
-  if (route().sub !== 'import') { go('#/more/import'); await new Promise(r => setTimeout(r, 50)); }
-  const box = $('#importPreview'); if (!box) return;
-  box.innerHTML = '<p class="muted">Reading ' + esc(file.name) + '…</p>';
+  if (!file) return;
+  const heading = importReadingStatus(file, 'Reading…');
+  setImportPreview(heading);
+  if (!$('#importPreview')) toast('Reading ' + (file.name || 'file') + '…');
+  const box = await waitForImportBox();
+  if (!box) {
+    toast('Could not open the Import screen. Open More, then Import data, and try again.');
+    return;
+  }
+  setImportPreview(heading);
   try {
-    const p = await planFromFile(file); pending = p; const sum = p.summary(), rg = p.range();
-    if (!p.count()) { box.innerHTML = `<div class="alert warn" style="margin-top:12px"><span class="ic">⚠️</span><div><b>Nothing to import</b>${p.notes.map(esc).join('<br>') || 'No supported data found in this file.'}${p.ignored.size ? '<br><span class="tiny">Skipped: ' + esc([...p.ignored].slice(0, 8).join(', ')) + '</span>' : ''}</div></div>`; return; }
-    box.innerHTML = `<div class="card" style="margin-top:12px;background:var(--accent2)"><h3>${esc(p.kind)}</h3><ul style="margin:6px 0;padding-left:20px">${sum.map(s => `<li>${esc(s)}</li>`).join('')}</ul>${rg ? `<div class="small muted">${fmtDay(dayStr(new Date(rg[0])))} → ${fmtDay(dayStr(new Date(rg[1])))}</div>` : ''}${p.notes.map(n => `<div class="small" style="color:var(--warn)">${esc(n)}</div>`).join('')}${p.ignored.size ? `<div class="tiny" style="margin-top:6px">Not imported (unsupported): ${esc([...p.ignored].slice(0, 10).join(', '))}</div>` : ''}
-    <p class="small muted" style="margin:10px 0 0">Imported into this device and merged with what is already here. Matching labs (same test, date, and value) and matching scans or blood-pressure readings are skipped so existing data is not overwritten.</p>
+    const p = await planFromFile(file);
+    pending = p;
+    const sum = p.summary(), rg = p.range();
+    const fileLine = `<div class="small"><b>${esc(file.name || 'Untitled')}</b> · ${fmtSize(file.size || 0)}</div>`;
+    if (!p.count()) {
+      setImportPreview(fileLine + `<div class="alert warn" style="margin-top:12px"><span class="ic">⚠️</span><div><b>Nothing to import</b><div class="small">${p.notes.map(esc).join('<br>') || 'No supported data found in this file. Use an app import/backup JSON, a Health Auto Export file, or a blood-pressure CSV.'}</div>${p.ignored.size ? '<br><span class="tiny">Skipped: ' + esc([...p.ignored].slice(0, 8).join(', ')) + '</span>' : ''}</div></div>`);
+      return;
+    }
+    setImportPreview(fileLine + `<div class="card" style="margin-top:12px;background:var(--accent2)"><h3>${esc(p.kind)}</h3><ul style="margin:6px 0;padding-left:20px">${sum.map(s => `<li>${esc(s)}</li>`).join('')}</ul>${rg ? `<div class="small muted">${fmtDay(dayStr(new Date(rg[0])))} → ${fmtDay(dayStr(new Date(rg[1])))}</div>` : ''}${p.notes.map(n => `<div class="small" style="color:var(--warn)">${esc(n)}</div>`).join('')}${p.ignored.size ? `<div class="tiny" style="margin-top:6px">Not imported (unsupported): ${esc([...p.ignored].slice(0, 10).join(', '))}</div>` : ''}
+    <p class="small muted" style="margin:10px 0 0">Saved on this device and merged with what is already here. Matching labs (same test, date, and value) and matching scans or blood-pressure readings are skipped so existing data is not overwritten.</p>
     ${p.isBackup ? `<label class="small" style="display:block;margin:10px 0"><input type="checkbox" id="replaceAll"> Replace everything on this device with this file (do not merge)</label>` : ''}
-    <div class="btns" style="margin-top:10px"><button class="btn" data-act="confirmImport">Import</button><button class="btn ghost" data-act="cancelImport">Cancel</button></div></div>`;
-  } catch (e) { box.innerHTML = `<div class="alert bad" style="margin-top:12px"><span class="ic">⚠️</span><div><b>Could not read this file</b>${esc(e.message)}</div></div>`; }
+    <div class="btns" style="margin-top:10px"><button class="btn" data-act="confirmImport">Import</button><button class="btn ghost" data-act="cancelImport">Cancel</button></div></div>`);
+  } catch (e) {
+    const reason = (e && e.message) ? e.message : String(e);
+    setImportPreview(importReadingStatus(file, '') + `<div class="alert bad" style="margin-top:12px"><span class="ic">⚠️</span><div><b>Could not read this file</b><div class="small">${esc(reason)}</div></div></div>`);
+  }
 }
 
 /* ---------- BACKUP ---------- */
 let backupBlob = null;
 function viewBackup() {
   return shell('Backup & restore', `<div class="card"><h2>Back up</h2><p style="margin-top:0" class="small">Creates one JSON file with all your labs, scans, readings, fitness data <b>and attached PDFs/images</b>.</p><div id="backupOut"><button class="btn block" data-act="prepBackup">Prepare backup</button></div><p class="tiny">${window.__lastBackup ? 'Last backup: ' + fmtTs(window.__lastBackup) : 'No backup made yet.'}</p></div>
-  <div class="card"><h2>Restore</h2><p style="margin-top:0" class="small">Load a backup file to move your data to this device. It is merged with what is already here, unless you choose to replace.</p><button class="btn sec block" data-act="pickImport">Restore from backup…</button><div id="importPreview"></div></div>
+  <div class="card"><h2>Restore</h2><p style="margin-top:0" class="small">Load a backup file to move your data to this device. It is merged with what is already here, unless you choose to replace.</p>${importFileLabel("Restore from backup…", "sec block")}<div id="importPreview">${importPreviewHTML}</div></div>
   <div class="card"><div class="small muted">Backups are not encrypted. Keep the file private.</div></div>`, { back: '#/more', backLabel: 'More' });
 }
 async function prepBackup() {
   const out = $('#backupOut'); out.innerHTML = '<p class="muted">Preparing…</p>';
   try {
-    const files = await DB.all('files'); const parts = [];
+    const files = await allFileMeta(); const parts = [];
     const j = x => JSON.stringify(x);
     parts.push(`{"app":"health-app","format":1,"exportedAt":${j(new Date().toISOString())},"settings":${j(SETTINGS)},"labs":${j(S.labs)},"scans":${j(S.scans)},"bp":${j(S.bp)},"vitals":${j(S.vitals)},"workouts":${j(S.workouts)},"files":[`);
     let first = true;
     for (const f of files) {
-      const data = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(f.blob); });
+      const blob = await loadFileBlob(f); const data = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(blob); });
       parts.push((first ? '' : ',') + `{"id":${j(f.id)},"name":${j(f.name)},"type":${j(f.type)},"size":${f.size || 0},"data":${j(data)}}`); first = false;
     }
     parts.push(']}');
@@ -1007,6 +1236,27 @@ function viewLockSettings() {
 }
 function showPinSetup() { lockMode = 'set'; lockEntry = ''; lockTmp = ''; lockMsg = ''; const d = document.createElement('div'); d.id = 'pinlayer'; d.innerHTML = lockUI('New passcode', 'Choose 4 to 6 digits, then tap Done'); document.body.appendChild(d); }
 function redrawPinLayer() { const L = $('#pinlayer'); if (L) L.innerHTML = lockUI(lockTmp ? 'Confirm passcode' : 'New passcode', lockTmp ? 'Enter it once more, then tap Done' : 'Choose 4 to 6 digits, then tap Done'); else renderLock(); }
+function ensureImportInput() {
+  let i = document.getElementById('importFile');
+  if (i) return i;
+  i = document.createElement('input');
+  i.type = 'file';
+  i.id = 'importFile';
+  i.className = 'sr-file';
+  i.multiple = false;
+  // No accept= — iOS often greys out .json when application/json or .json is listed.
+  i.setAttribute('aria-hidden', 'true');
+  i.addEventListener('change', () => {
+    const f = i.files && i.files[0];
+    const cb = i._cb || startImport;
+    i.value = '';
+    i._cb = null;
+    if (f) cb(f);
+  });
+  document.body.appendChild(i);
+  return i;
+}
+
 /* ---------- actions ---------- */
 const ACT = {
   closeSheet: () => closeSheet(),
@@ -1020,16 +1270,32 @@ const ACT = {
   fitRange: d => { ui.fitRange = +d.d; render.keep = true; render(); },
   addVital: () => vitalForm(),
   viewFile: d => viewFile(d.id),
-  importCSV: () => pickFile('.csv,text/csv,text/plain,.json,application/json', startImport),
-  importFitness: () => pickFile('.json,.csv,application/json,text/csv,text/plain', startImport),
-  pickImport: () => pickFile('.json,.csv,application/json,text/csv,text/plain', startImport),
-  cancelImport: () => { pending = null; const b = $('#importPreview'); if (b) b.innerHTML = ''; },
+  importCSV: () => pickFile(null, startImport),
+  importFitness: () => pickFile(null, startImport),
+  pickImport: () => pickFile(null, startImport),
+  showPaste: () => { const b = $('#pasteBox'); if (b) b.hidden = !b.hidden; },
+  importPasted: () => {
+    const text = $('#pasteArea')?.value || '';
+    if (!text.trim()) return toast('Paste the JSON or CSV text first');
+    const file = new File([text], 'pasted-import.txt', { type: 'text/plain' });
+    startImport(file);
+  },
+  cancelImport: () => { pending = null; setImportPreview(''); },
   confirmImport: async () => {
     if (!pending) return; const replace = $('#replaceAll')?.checked;
     if (replace && !confirm('Replace ALL data on this device with this backup?')) return;
-    const p = pending; pending = null; const box = $('#importPreview'); box.innerHTML = '<p class="muted">Importing…</p>';
-    try { const st = await commitPlan(p, replace); const skip = [st.labsSkipped && `${st.labsSkipped} lab${st.labsSkipped>1?'s':''} already on this device`, st.scansSkipped && `${st.scansSkipped} scan${st.scansSkipped>1?'s':''} already on this device`, st.bpSkipped && `${st.bpSkipped} blood pressure reading${st.bpSkipped>1?'s':''} already on this device`].filter(Boolean); box.innerHTML = `<div class="alert info" style="margin-top:12px"><span class="ic">✅</span><div><b>Imported and merged</b>${st.labsAdded?`${st.labsAdded} lab result${st.labsAdded>1?'s':''}`:''}${st.scansAdded?`<br>${st.scansAdded} scan${st.scansAdded>1?'s':''}/report${st.scansAdded>1?'s':''}`:''}${st.bpAdded?`<br>${st.bpAdded} blood pressure reading${st.bpAdded>1?'s':''}`:''}${st.filesAdded?`<br>${st.filesAdded} attached file${st.filesAdded>1?'s':''}`:''}${skip.length?`<br><span class="small muted">Skipped (already present): ${esc(skip.join('; '))}</span>`:''}<br><a data-go="#/home">Go to dashboard</a></div></div>`; toast('Import complete'); }
-    catch (e) { box.innerHTML = `<div class="alert bad"><span class="ic">⚠️</span><div><b>Import failed</b>${esc(e.message)}</div></div>`; }
+    const p = pending; pending = null;
+    const setStatus = msg => setImportPreview('<p class="muted">' + esc(msg) + '</p>');
+    setStatus('Importing…');
+    try {
+      const st = await commitPlan(p, replace, setStatus);
+      const skip = [st.labsSkipped && `${st.labsSkipped} lab${st.labsSkipped>1?'s':''} already on this device`, st.scansSkipped && `${st.scansSkipped} scan${st.scansSkipped>1?'s':''} already on this device`, st.bpSkipped && `${st.bpSkipped} blood pressure reading${st.bpSkipped>1?'s':''} already on this device`].filter(Boolean);
+      setImportPreview(`<div class="alert info" style="margin-top:12px"><span class="ic">✅</span><div><b>Imported and merged</b>${st.labsAdded?`${st.labsAdded} lab result${st.labsAdded>1?'s':''}`:''}${st.scansAdded?`<br>${st.scansAdded} scan${st.scansAdded>1?'s':''}/report${st.scansAdded>1?'s':''}`:''}${st.bpAdded?`<br>${st.bpAdded} blood pressure reading${st.bpAdded>1?'s':''}`:''}${st.filesAdded?`<br>${st.filesAdded} attached file${st.filesAdded>1?'s':''}`:''}${skip.length?`<br><span class="small muted">Skipped (already present): ${esc(skip.join('; '))}</span>`:''}<br><a data-go="#/home">Go to dashboard</a></div></div>`);
+      toast('Import complete');
+    } catch (e) {
+      const reason = (e && e.message) ? e.message : String(e);
+      setImportPreview(`<div class="alert bad"><span class="ic">⚠️</span><div><b>Import failed</b><div class="small">${esc(reason)}</div></div></div>`);
+    }
   },
   prepBackup: () => prepBackup(),
   downloadBackup: () => { const a = document.createElement('a'); a.href = URL.createObjectURL(backupBlob); a.download = backupBlob.fname; document.body.appendChild(a); a.click(); setTimeout(() => { a.remove(); }, 500); },
@@ -1073,13 +1339,14 @@ const ACT = {
   window.__hasPin = !!(await getMeta('pin'));
   locked = window.__hasPin; lockMode = 'unlock';
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
+  ensureImportInput();
   render();
   let hiddenAt = 0;
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) hiddenAt = Date.now();
     else if (window.__hasPin && hiddenAt && Date.now() - hiddenAt > 30000) { locked = true; lockEntry = ''; lockMode = 'unlock'; closeSheet(); render(); }
   });
-  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js?v=' + encodeURIComponent(APP_VERSION)).catch(() => {});
   // storage info
   if (navigator.storage?.estimate) navigator.storage.estimate().then(e => { const el = $('#storageInfo'); if (el) el.textContent += ` Using about ${fmtSize(e.usage || 0)}.`; }).catch(() => {});
 })();
