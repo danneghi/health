@@ -66,10 +66,10 @@ main{padding:4px 16px 0;display:flex;flex-direction:column;gap:14px}
 .p-normal,.p-ok{background:var(--good-bg);color:var(--good)}
 .p-elevated,.p-low{background:var(--warn-bg);color:var(--warn)}
 .p-stage1{background:var(--orange-bg);color:var(--orange)}
-.p-stage2,.p-high{background:var(--bad-bg);color:var(--bad)}
+.p-stage2,.p-high,.p-abnormal{background:var(--bad-bg);color:var(--bad)}
 .p-crisis{background:var(--crisis-bg);color:var(--crisis)}
 .p-none{background:var(--accent2);color:var(--ink2)}
-.c-normal,.c-ok{color:var(--good)} .c-elevated,.c-low{color:var(--warn)} .c-stage1{color:var(--orange)} .c-stage2,.c-high{color:var(--bad)} .c-crisis{color:var(--crisis)}
+.c-normal,.c-ok{color:var(--good)} .c-elevated,.c-low{color:var(--warn)} .c-stage1{color:var(--orange)} .c-stage2,.c-high,.c-abnormal{color:var(--bad)} .c-crisis{color:var(--crisis)}
 .list{display:flex;flex-direction:column}
 .item{display:flex;align-items:center;gap:12px;padding:13px 0;border-top:1px solid var(--line);cursor:pointer;background:none;border-left:0;border-right:0;border-bottom:0;text-align:left;width:100%}
 .item:first-child{border-top:0}
@@ -216,12 +216,28 @@ function bpCat(s, d) {
 }
 const bpPill = c => `<span class="pill p-${c}">${BP_CATS[c].label}</span>`;
 function labFlag(l) {
-  if (l.refLow != null && l.value < l.refLow) return 'low';
-  if (l.refHigh != null && l.value > l.refHigh) return 'high';
+  const ft = String(l.flagText || '').toLowerCase();
+  if (ft.includes('above')) return 'high';
+  if (ft.includes('below')) return 'low';
+  if (/\babnormal\b/.test(ft)) return 'abnormal';
+  if (l.value == null || l.qualifier) return (l.refLow != null || l.refHigh != null) ? 'ok' : 'none';
+  if (l.refLow != null && Number(l.value) < l.refLow) return 'low';
+  if (l.refHigh != null && Number(l.value) > l.refHigh) return 'high';
   return (l.refLow != null || l.refHigh != null) ? 'ok' : 'none';
 }
-const flagLabel = f => ({ low: 'Low', high: 'High', ok: 'In range', none: 'No range' }[f]);
+const flagLabel = f => ({ low: 'Low', high: 'High', ok: 'In range', none: 'No range', abnormal: 'Abnormal' }[f] || f);
 const flagPill = f => `<span class="pill p-${f}">${flagLabel(f)}</span>`;
+function labValueText(l) {
+  if (l.resultText) return l.resultText;
+  if (l.textValue && (l.value == null || l.qualifier)) return l.unit && !String(l.textValue).includes(l.unit) ? `${l.textValue} ${l.unit}` : String(l.textValue);
+  if (l.value != null) return `${num(l.value, 3)}${l.unit ? ' ' + l.unit : ''}`;
+  return '—';
+}
+function labHasNumber(l) { return l.value != null && l.value !== '' && !l.qualifier && isFinite(Number(l.value)); }
+function labMergeKey(l) {
+  const v = labHasNumber(l) ? String(Number(l.value)) : String(l.resultText || l.textValue || '').toLowerCase().trim();
+  return testKey(l.test) + '|' + (l.date || '') + '|' + v;
+}
 const testKey = n => String(n || '').trim().toLowerCase().replace(/\s+/g, ' ');
 function parseRange(txt) {
   txt = String(txt || '').trim().replace(/,/g, '.');
@@ -583,13 +599,40 @@ async function planFromFile(file) {
   }
   return planFromCSV(text, file.name);
 }
+function scanMergeKey(s) { return `${String(s.type || '').toLowerCase()}|${s.date || ''}|${String(s.result || '').toLowerCase()}`; }
+function bpMergeKey(b) { return `${b.ts}|${b.sys}|${b.dia}`; }
 async function commitPlan(p, replace) {
+  const stats = { labsIn: (p.labs || []).length, labsAdded: 0, labsSkipped: 0, scansIn: (p.scans || []).length, scansAdded: 0, scansSkipped: 0, bpIn: (p.bp || []).length, bpAdded: 0, bpSkipped: 0, filesAdded: 0 };
   if (replace) { for (const s of ['labs', 'scans', 'bp', 'vitals', 'workouts', 'files']) await DB.clear(s); }
-  await DB.putMany('labs', p.labs); await DB.putMany('scans', p.scans); await DB.putMany('bp', p.bp);
+  let labs = p.labs || [], scans = p.scans || [], bp = p.bp || [], files = p.files || [];
+  if (!replace) {
+    const el = await DB.all('labs'), es = await DB.all('scans'), eb = await DB.all('bp'), ef = new Set((await DB.all('files')).map(f => f.id));
+    const lk = new Set(el.map(labMergeKey)), sk = new Set(es.map(scanMergeKey)), bk = new Set(eb.map(bpMergeKey));
+    const eids = new Set([...el.map(x => x.id), ...es.map(x => x.id), ...eb.map(x => x.id)]);
+    const keep = (arr, set, keyfn, existingIds) => {
+      const out = [];
+      for (const x of arr) {
+        const k = keyfn(x);
+        if (existingIds.has(x.id) || set.has(k)) continue;
+        set.add(k); out.push(x);
+      }
+      return out;
+    };
+    const nL = labs.length, nS = scans.length, nB = bp.length;
+    labs = keep(labs, lk, labMergeKey, eids);
+    scans = keep(scans, sk, scanMergeKey, eids);
+    bp = keep(bp, bk, bpMergeKey, eids);
+    files = files.filter(f => !ef.has(f.id));
+    stats.labsSkipped = nL - labs.length; stats.scansSkipped = nS - scans.length; stats.bpSkipped = nB - bp.length;
+  }
+  stats.labsAdded = labs.length; stats.scansAdded = scans.length; stats.bpAdded = bp.length;
+  await DB.putMany('labs', labs); await DB.putMany('scans', scans); await DB.putMany('bp', bp);
   await DB.putMany('vitals', p.vitals()); await DB.putMany('workouts', p.workouts);
-  for (const f of p.files) { const blob = await (await fetch(f.data)).blob(); await DB.put('files', { id: f.id, name: f.name, type: f.type, size: f.size ?? blob.size, blob }); }
+  for (const f of files) { const blob = await (await fetch(f.data)).blob(); await DB.put('files', { id: f.id, name: f.name, type: f.type, size: f.size ?? blob.size, blob }); stats.filesAdded++; }
   if (p.settings) { Object.assign(SETTINGS, p.settings); await saveSettings(); }
   await loadAll();
+  p.commitStats = stats;
+  return stats;
 }
 /* ---------- routing / shell ---------- */
 const ICONS = {
@@ -703,7 +746,7 @@ function viewHome() {
   } else if (hasData) body += `<div class="card"><h2>Blood pressure</h2><p class="muted" style="margin:0 0 10px">No readings yet.</p><button class="btn sm" data-act="addBP">Add reading</button></div>`;
   // labs
   if (S.labs.length) {
-    body += `<div class="card"><h2>Labs out of range</h2>${flagged.length ? `<div class="list">${flagged.slice(0, 5).map(l => `<button class="item" data-go="#/labs/test/${encodeURIComponent(testKey(l.test))}"><div class="grow"><div class="t">${esc(l.test)}</div><div class="tiny">${fmtDay(l.date)}${l.source ? ' · ' + esc(l.source) : ''} · range ${esc(rangeText(l))} ${esc(l.unit)}</div></div><div style="text-align:right"><b class="c-${labFlag(l)}">${num(l.value, 2)}</b> <span class="unit">${esc(l.unit)}</span><br>${flagPill(labFlag(l))}</div></button>`).join('')}</div>` : `<div class="row"><span class="pill p-ok">All in range</span><span class="small muted">based on the latest result for each of ${labsNow.length} test${labsNow.length > 1 ? 's' : ''}</span></div>`}</div>`;
+    body += `<div class="card"><h2>Labs out of range</h2>${flagged.length ? `<div class="list">${flagged.slice(0, 5).map(l => `<button class="item" data-go="#/labs/test/${encodeURIComponent(testKey(l.test))}"><div class="grow"><div class="t">${esc(l.test)}</div><div class="tiny">${fmtDay(l.date)}${l.source ? ' · ' + esc(l.source) : ''} · range ${esc(rangeText(l))} ${esc(l.unit)}</div></div><div style="text-align:right"><b class="c-${labFlag(l)}">${esc(labValueText(l))}</b><br>${flagPill(labFlag(l))}</div></button>`).join('')}</div>` : `<div class="row"><span class="pill p-ok">All in range</span><span class="small muted">based on the latest result for each of ${labsNow.length} test${labsNow.length > 1 ? 's' : ''}</span></div>`}</div>`;
   }
   // weight + steps
   const w = latestVital('weight'), st = latestVital('steps');
@@ -718,20 +761,21 @@ function viewHome() {
 /* ---------- LABS ---------- */
 function viewLabs() {
   const groups = [...labsByTest().entries()].map(([k, a]) => ({ k, a, last: a[a.length - 1] })).sort((x, y) => y.last.date.localeCompare(x.last.date));
-  const list = groups.length ? `<div class="card"><div class="list">${groups.map(({ k, a, last }) => { const f = labFlag(last); return `<button class="item" data-go="#/labs/test/${encodeURIComponent(k)}"><div class="grow"><div class="t">${esc(last.test)}</div><div class="tiny">${fmtDay(last.date)}${last.source ? ' · ' + esc(last.source) : ''} · ${a.length} result${a.length > 1 ? 's' : ''}</div></div>${sparkline(a.slice(-8).map(x => x.value), f === 'ok' || f === 'none' ? 'var(--accent)' : 'var(--bad)')}<div style="text-align:right;min-width:80px"><b class="c-${f}">${num(last.value, 2)}</b> <span class="unit">${esc(last.unit)}</span><br>${flagPill(f)}</div></button>`; }).join('')}</div></div>` : `<div class="card empty"><div class="em">🧪</div><b>No lab results yet</b><p class="muted">Add results by hand from MyChart or a lab report and attach the PDF.</p></div>`;
+  const list = groups.length ? `<div class="card"><div class="list">${groups.map(({ k, a, last }) => { const f = labFlag(last); return `<button class="item" data-go="#/labs/test/${encodeURIComponent(k)}"><div class="grow"><div class="t">${esc(last.test)}</div><div class="tiny">${fmtDay(last.date)}${last.source ? ' · ' + esc(last.source) : ''} · ${a.length} result${a.length > 1 ? 's' : ''}</div></div>${sparkline(a.filter(labHasNumber).slice(-8).map(x => Number(x.value)), f === 'ok' || f === 'none' ? 'var(--accent)' : 'var(--bad)')}<div style="text-align:right;min-width:80px"><b class="c-${f}">${esc(labValueText(last))}</b><br>${flagPill(f)}</div></button>`; }).join('')}</div></div>` : `<div class="card empty"><div class="em">🧪</div><b>No lab results yet</b><p class="muted">Add results by hand from MyChart or a lab report and attach the PDF.</p></div>`;
   return shell('Labs', `<button class="btn block" data-act="addLab">+ Add lab result</button>${list}`, { sub: groups.length ? `${groups.length} tests · ${S.labs.length} results` : '' });
 }
 function viewLabTest(key) {
   key = decodeURIComponent(key); const a = labsByTest().get(key);
   if (!a) return shell('Lab', '<div class="card">Test not found.</div>', { back: '#/labs', backLabel: 'Labs' });
-  const last = a[a.length - 1], f = labFlag(last), vals = a.map(x => x.value);
+  const last = a[a.length - 1], f = labFlag(last);
   const band = a.slice().reverse().find(x => x.refLow != null || x.refHigh != null);
-  const pts = a.map(x => ({ t: dayToTs(x.date), v: x.value, color: ({ low: 'var(--warn)', high: 'var(--bad)' })[labFlag(x)], tip: `${fmtDay(x.date)}: ${num(x.value, 3)} ${x.unit}${labFlag(x) === 'high' || labFlag(x) === 'low' ? ' (' + flagLabel(labFlag(x)) + ')' : ''}` }));
-  const body = `<div class="card"><div class="row between"><div><div class="big c-${f}">${num(last.value, 2)} <span class="unit">${esc(last.unit)}</span></div><div class="small muted">${fmtDay(last.date)}${last.source ? ' · ' + esc(last.source) : ''}</div></div>${flagPill(f)}</div>${rangeText(last) ? `<div class="small muted" style="margin-top:6px">Reference range: ${esc(rangeText(last))} ${esc(last.unit)}</div>` : ''}</div>
-  <div class="card"><h2>Trend</h2>${a.length > 1 ? lineChart({ series: [{ color: 'var(--accent)', pts }], band: band ? { lo: band.refLow, hi: band.refHigh } : null, label: last.test + ' trend' }) : '<p class="muted small" style="margin:0">Add another result to see a trend.</p>' + lineChart({ series: [{ color: 'var(--accent)', pts }], band: band ? { lo: band.refLow, hi: band.refHigh } : null, h: 140 })}${band ? '<div class="legend"><span><span class="dot" style="background:var(--good);opacity:.4"></span>reference range</span></div>' : ''}</div>
-  ${a.length > 1 ? `<div class="tiles3"><div class="tile"><div class="lab">Lowest</div><div class="v">${num(Math.min(...vals), 2)}</div></div><div class="tile"><div class="lab">Average</div><div class="v">${num(avg(vals), 2)}</div></div><div class="tile"><div class="lab">Highest</div><div class="v">${num(Math.max(...vals), 2)}</div></div></div>` : ''}
+  const pts = a.filter(labHasNumber).map(x => ({ t: dayToTs(x.date), v: Number(x.value), color: ({ low: 'var(--warn)', high: 'var(--bad)', abnormal: 'var(--bad)' })[labFlag(x)], tip: `${fmtDay(x.date)}: ${labValueText(x)}${['high','low','abnormal'].includes(labFlag(x)) ? ' (' + flagLabel(labFlag(x)) + ')' : ''}` }));
+  const vals = a.filter(labHasNumber).map(x => Number(x.value));
+  const body = `<div class="card"><div class="row between"><div><div class="big c-${f}">${esc(labValueText(last))}</div><div class="small muted">${fmtDay(last.date)}${last.source ? ' · ' + esc(last.source) : ''}</div></div>${flagPill(f)}</div>${rangeText(last) ? `<div class="small muted" style="margin-top:6px">Reference range: ${esc(rangeText(last))} ${esc(last.unit)}</div>` : ''}</div>
+  <div class="card"><h2>Trend</h2>${pts.length ? lineChart({ series: [{ color: 'var(--accent)', pts }], band: band ? { lo: band.refLow, hi: band.refHigh } : null, label: last.test + ' trend', h: pts.length>1?undefined:140 }) : '<p class="muted small" style="margin:0">No numeric results to chart.</p>'}${pts.length===1 ? '<p class="muted small">Add another numeric result to see a trend.</p>' : ''}${band ? '<div class="legend"><span><span class="dot" style="background:var(--good);opacity:.4"></span>reference range</span></div>' : ''}</div>
+  ${vals.length > 1 ? `<div class="tiles3"><div class="tile"><div class="lab">Lowest</div><div class="v">${num(Math.min(...vals), 2)}</div></div><div class="tile"><div class="lab">Average</div><div class="v">${num(avg(vals), 2)}</div></div><div class="tile"><div class="lab">Highest</div><div class="v">${num(Math.max(...vals), 2)}</div></div></div>` : ''}
   <button class="btn sec block" data-act="addLab" data-test="${esc(last.test)}">+ Add new result for this test</button>
-  <div class="card"><h2>History</h2><div class="list">${a.slice().reverse().map(x => `<button class="item" data-act="editLab" data-id="${x.id}"><div class="grow"><div class="t">${fmtDay(x.date)}</div><div class="tiny">${esc(x.source || '')}${x.files?.length ? ' · 📎 ' + x.files.length + ' file' + (x.files.length > 1 ? 's' : '') : ''}${x.notes ? ' · ' + esc(x.notes.slice(0, 40)) : ''}</div></div><div style="text-align:right"><b class="c-${labFlag(x)}">${num(x.value, 3)}</b> <span class="unit">${esc(x.unit)}</span><br>${labFlag(x) !== 'none' ? flagPill(labFlag(x)) : ''}</div><span class="chev">›</span></button>`).join('')}</div></div>`;
+  <div class="card"><h2>History</h2><div class="list">${a.slice().reverse().map(x => `<button class="item" data-act="editLab" data-id="${x.id}"><div class="grow"><div class="t">${fmtDay(x.date)}</div><div class="tiny">${esc(x.source || '')}${x.files?.length ? ' · 📎 ' + x.files.length + ' file' + (x.files.length > 1 ? 's' : '') : ''}${x.notes ? ' · ' + esc(x.notes.slice(0, 40)) : ''}</div></div><div style="text-align:right"><b class="c-${labFlag(x)}">${esc(labValueText(x))}</b><br>${labFlag(x) !== 'none' ? flagPill(labFlag(x)) : ''}</div><span class="chev">›</span></button>`).join('')}</div></div>`;
   return shell(last.test, body, { back: '#/labs', backLabel: 'Labs' });
 }
 const LAB_NAMES = ['Total Cholesterol', 'LDL Cholesterol', 'HDL Cholesterol', 'Triglycerides', 'Non-HDL Cholesterol', 'HbA1c', 'Glucose (fasting)', 'Creatinine', 'eGFR', 'BUN', 'Potassium', 'Sodium', 'Magnesium', 'Calcium', 'Vitamin D', 'Vitamin B12', 'TSH', 'PSA', 'ALT', 'AST', 'Alkaline Phosphatase', 'Hemoglobin', 'Hematocrit', 'WBC', 'Platelets', 'Ferritin', 'CRP', 'Uric Acid', 'Lipoprotein(a)', 'ApoB'];
@@ -904,7 +948,8 @@ async function startImport(file) {
     const p = await planFromFile(file); pending = p; const sum = p.summary(), rg = p.range();
     if (!p.count()) { box.innerHTML = `<div class="alert warn" style="margin-top:12px"><span class="ic">⚠️</span><div><b>Nothing to import</b>${p.notes.map(esc).join('<br>') || 'No supported data found in this file.'}${p.ignored.size ? '<br><span class="tiny">Skipped: ' + esc([...p.ignored].slice(0, 8).join(', ')) + '</span>' : ''}</div></div>`; return; }
     box.innerHTML = `<div class="card" style="margin-top:12px;background:var(--accent2)"><h3>${esc(p.kind)}</h3><ul style="margin:6px 0;padding-left:20px">${sum.map(s => `<li>${esc(s)}</li>`).join('')}</ul>${rg ? `<div class="small muted">${fmtDay(dayStr(new Date(rg[0])))} → ${fmtDay(dayStr(new Date(rg[1])))}</div>` : ''}${p.notes.map(n => `<div class="small" style="color:var(--warn)">${esc(n)}</div>`).join('')}${p.ignored.size ? `<div class="tiny" style="margin-top:6px">Not imported (unsupported): ${esc([...p.ignored].slice(0, 10).join(', '))}</div>` : ''}
-    ${p.isBackup ? `<label class="small" style="display:block;margin:10px 0"><input type="checkbox" id="replaceAll"> Replace everything on this device with this backup (otherwise it is merged)</label>` : ''}
+    <p class="small muted" style="margin:10px 0 0">Imported into this device and merged with what is already here. Matching labs (same test, date, and value) and matching scans or blood-pressure readings are skipped so existing data is not overwritten.</p>
+    ${p.isBackup ? `<label class="small" style="display:block;margin:10px 0"><input type="checkbox" id="replaceAll"> Replace everything on this device with this file (do not merge)</label>` : ''}
     <div class="btns" style="margin-top:10px"><button class="btn" data-act="confirmImport">Import</button><button class="btn ghost" data-act="cancelImport">Cancel</button></div></div>`;
   } catch (e) { box.innerHTML = `<div class="alert bad" style="margin-top:12px"><span class="ic">⚠️</span><div><b>Could not read this file</b>${esc(e.message)}</div></div>`; }
 }
@@ -975,7 +1020,7 @@ const ACT = {
     if (!pending) return; const replace = $('#replaceAll')?.checked;
     if (replace && !confirm('Replace ALL data on this device with this backup?')) return;
     const p = pending; pending = null; const box = $('#importPreview'); box.innerHTML = '<p class="muted">Importing…</p>';
-    try { await commitPlan(p, replace); box.innerHTML = `<div class="alert info" style="margin-top:12px"><span class="ic">✅</span><div><b>Imported</b>${p.summary().map(esc).join('<br>')}<br><a data-go="#/home">Go to dashboard</a></div></div>`; toast('Import complete'); }
+    try { const st = await commitPlan(p, replace); const skip = [st.labsSkipped && `${st.labsSkipped} lab${st.labsSkipped>1?'s':''} already on this device`, st.scansSkipped && `${st.scansSkipped} scan${st.scansSkipped>1?'s':''} already on this device`, st.bpSkipped && `${st.bpSkipped} blood pressure reading${st.bpSkipped>1?'s':''} already on this device`].filter(Boolean); box.innerHTML = `<div class="alert info" style="margin-top:12px"><span class="ic">✅</span><div><b>Imported and merged</b>${st.labsAdded?`${st.labsAdded} lab result${st.labsAdded>1?'s':''}`:''}${st.scansAdded?`<br>${st.scansAdded} scan${st.scansAdded>1?'s':''}/report${st.scansAdded>1?'s':''}`:''}${st.bpAdded?`<br>${st.bpAdded} blood pressure reading${st.bpAdded>1?'s':''}`:''}${st.filesAdded?`<br>${st.filesAdded} attached file${st.filesAdded>1?'s':''}`:''}${skip.length?`<br><span class="small muted">Skipped (already present): ${esc(skip.join('; '))}</span>`:''}<br><a data-go="#/home">Go to dashboard</a></div></div>`; toast('Import complete'); }
     catch (e) { box.innerHTML = `<div class="alert bad"><span class="ic">⚠️</span><div><b>Import failed</b>${esc(e.message)}</div></div>`; }
   },
   prepBackup: () => prepBackup(),
