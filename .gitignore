@@ -1,0 +1,8 @@
+# never commit health data
+health-backup-*.json
+*backup*.json
+initial-import*.json
+*.pdf
+*.dcm
+*.csv
+.DS_Store
